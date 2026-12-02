@@ -1,0 +1,6 @@
+{
+  "ReleaseId": "v2-fault",
+  "FaultMode": "canary",
+  "EnableCanary": "true",
+  "DeploymentStrategy": "Canary10Percent5Minutes"
+}

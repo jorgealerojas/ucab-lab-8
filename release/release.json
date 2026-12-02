@@ -1,0 +1,6 @@
+{
+  "ReleaseId": "v1",
+  "FaultMode": "off",
+  "EnableCanary": "false",
+  "DeploymentStrategy": "AllAtOnce"
+}

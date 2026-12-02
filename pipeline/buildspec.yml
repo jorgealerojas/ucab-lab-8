@@ -1,0 +1,27 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+    commands:
+      - python -m pip install --disable-pip-version-check -e '.[dev]'
+      - sam --version
+  pre_build:
+    commands:
+      - python -m ruff check app scripts tests
+      - python -m pytest
+      - sam validate --lint --template-file infra/template.yaml
+      - python scripts/validate_release.py release/release.json
+  build:
+    commands:
+      - sam build --template-file infra/template.yaml --build-dir .aws-sam/build
+      - sam package --template-file .aws-sam/build/template.yaml --s3-bucket "$ARTIFACT_BUCKET" --s3-prefix "packages/$RUN_ID" --output-template-file packaged.yaml
+      - python scripts/build_artifacts.py --run-id "$RUN_ID" --release release/release.json --output template-configuration.json
+
+artifacts:
+  files:
+    - packaged.yaml
+    - template-configuration.json
+    - release/release.json
+  discard-paths: no

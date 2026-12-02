@@ -1,0 +1,56 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Rol temporal para recuperar la limpieza de un app stack de UCAB Unidad VIII.
+
+Parameters:
+  RunId:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{16}$'
+
+Resources:
+  CleanupRecoveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ucab8-${RunId}-cleanup-recovery
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DeleteApplication
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:*
+                  - apigateway:*
+                  - sqs:*
+                  - dynamodb:*
+                  - logs:*
+                  - cloudwatch:*
+                  - codedeploy:*
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:PassRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/ucab8-${RunId}-*'
+
+Outputs:
+  CleanupRecoveryRoleArn:
+    Value: !GetAtt CleanupRecoveryRole.Arn

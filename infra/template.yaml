@@ -1,0 +1,319 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform:
+  - AWS::LanguageExtensions
+  - AWS::Serverless-2016-10-31
+Description: Aplicacion serverless del laboratorio UCAB Unidad VIII.
+
+Parameters:
+  RunId:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{16}$'
+  ReleaseId:
+    Type: String
+    AllowedPattern: '^[a-zA-Z0-9._-]{2,32}$'
+  FaultMode:
+    Type: String
+    Default: 'off'
+    AllowedValues: ['off', 'canary']
+  EnableCanary:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  DeploymentStrategy:
+    Type: String
+    Default: AllAtOnce
+    AllowedValues: [AllAtOnce, Canary10Percent5Minutes]
+
+Conditions:
+  CanaryEnabled: !Equals [!Ref EnableCanary, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    MemorySize: 128
+    Timeout: 5
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: INFO
+
+Resources:
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/ucab8-${RunId}
+      RetentionInDays: 1
+
+  LabHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","responseLatency":"$context.responseLatency","integrationError":"$context.integrationErrorMessage"}'
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ucab8-${RunId}-dead-letter.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      MessageRetentionPeriod: 86400
+      SqsManagedSseEnabled: true
+
+  SubmissionQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ucab8-${RunId}-submissions.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      VisibilityTimeout: 30
+      MessageRetentionPeriod: 86400
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 2
+
+  SubmissionTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub ucab8-${RunId}-submissions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: submission_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: submission_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      SSESpecification:
+        SSEEnabled: true
+
+  ApiExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ucab8-${RunId}-api-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: SendSubmission
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt SubmissionQueue.Arn
+
+  StatusExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ucab8-${RunId}-status-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: ReadSubmissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt SubmissionTable.Arn
+
+  WorkerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ucab8-${RunId}-worker-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: ConsumeAndStore
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt SubmissionQueue.Arn
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt SubmissionTable.Arn
+
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ucab8-${RunId}-codedeploy-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ucab8-${RunId}-api
+      CodeUri: ../app/
+      Handler: api_handler.lambda_handler
+      Role: !GetAtt ApiExecutionRole.Arn
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref SubmissionQueue
+          RELEASE_ID: !Ref ReleaseId
+          FAULT_MODE: !Ref FaultMode
+      AutoPublishAlias: live
+      AutoPublishAliasAllProperties: true
+      DeploymentPreference:
+        Enabled: !If [CanaryEnabled, true, false]
+        Type: !Ref DeploymentStrategy
+        Alarms: [!Ref ApiAliasErrorAlarm]
+        Role: !GetAtt CodeDeployServiceRole.Arn
+      Events:
+        Submit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LabHttpApi
+            Path: /submissions
+            Method: POST
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ucab8-${RunId}-status
+      CodeUri: ../app/
+      Handler: status_handler.lambda_handler
+      Role: !GetAtt StatusExecutionRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SubmissionTable
+      Events:
+        Status:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LabHttpApi
+            Path: /submissions/{submission_id}
+            Method: GET
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ucab8-${RunId}-worker
+      CodeUri: ../app/
+      Handler: worker_handler.lambda_handler
+      Role: !GetAtt WorkerExecutionRole.Arn
+      Timeout: 5
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SubmissionTable
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SubmissionQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+
+  ApiAliasErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Revierte el canary si la version live produce errores.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+        - Name: Resource
+          Value: !Sub '${ApiFunction}:live'
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Detecta mensajes que agotaron los reintentos.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: ApiFunction
+    Properties:
+      LogGroupName: !Sub /aws/lambda/ucab8-${RunId}-api
+      RetentionInDays: 1
+
+  StatusFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: StatusFunction
+    Properties:
+      LogGroupName: !Sub /aws/lambda/ucab8-${RunId}-status
+      RetentionInDays: 1
+
+  WorkerFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: WorkerFunction
+    Properties:
+      LogGroupName: !Sub /aws/lambda/ucab8-${RunId}-worker
+      RetentionInDays: 1
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub https://${LabHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  QueueUrl:
+    Value: !Ref SubmissionQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  TableName:
+    Value: !Ref SubmissionTable
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+  WorkerFunctionName:
+    Value: !Ref WorkerFunction
+  AliasErrorAlarmName:
+    Value: !Ref ApiAliasErrorAlarm
